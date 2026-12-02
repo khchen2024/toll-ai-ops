@@ -1,0 +1,16 @@
+# Build & release tarballs
+dist/
+*.tar
+*.tar.gz
+*.tgz
+
+# Secrets & local environment overrides
+*.env
+!*.env.example
+sites.yaml
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store

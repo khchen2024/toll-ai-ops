@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+httpx
+pyyaml
+psycopg[binary]
+pgvector
+pypdf
+mcp
+

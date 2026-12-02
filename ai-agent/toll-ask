@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+  echo "Usage: toll-ask \"<query>\""
+  exit 1
+fi
+
+QUERY="$*"
+PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"model": "toll-ops-agent", "messages": [{"role": "user", "content": sys.argv[1]}]}))' "$QUERY")
+
+curl -sS --max-time 180 http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+print(r["choices"][0]["message"]["content"])
+'

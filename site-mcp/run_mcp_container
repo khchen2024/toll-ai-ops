@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Safe to run via: source /opt/site-mcp/bin/run_mcp_container [version]
+
+_run_site_mcp() {
+  local BASE_DIR="/opt/site-mcp"
+  local IMAGE_TAG="${1:-v1.0.0}"
+  local SITE_ID
+  SITE_ID="$(hostname)"
+  local MCP_AUTH_TOKEN="CHANGE_ME_STRONG_SECRET"
+  local HOST_LOG_DIR="/ros2/runtime/logs"
+  local HOST_PROXY_BIN="/opt/ros2/bin"
+  local HOST_SCRIPTS_DIR="/ros2/runtime/scripts"
+
+  local HOST_UID HOST_GID
+  HOST_UID=$(id -u lane_admin)
+  HOST_GID=$(id -g lane_admin)
+
+  mkdir -p "${BASE_DIR}/logs"
+  chown -R "${HOST_UID}:${HOST_GID}" "${BASE_DIR}"
+  chmod 750 "${BASE_DIR}" "${BASE_DIR}/bin" "${BASE_DIR}/logs"
+  chmod 644 "${BASE_DIR}/bin/site_server.py"
+
+  # 1. Restricted docker-socket-proxy bound strictly to 127.0.0.1:2375
+  docker rm -f mcp-docker-proxy >/dev/null 2>&1 || true
+  docker run -dt \
+    --name mcp-docker-proxy \
+    --network="host" \
+    --restart="unless-stopped" \
+    --security-opt label=disable \
+    -e LISTEN_ADDR="127.0.0.1:2375" \
+    -e CONTAINERS=1 \
+    -e EXEC=1 \
+    -e POST=1 \
+    -e IMAGES=0 \
+    -e NETWORKS=0 \
+    -e VOLUMES=0 \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    tecnativa/docker-socket-proxy:latest
+
+  # 2. site-mcp container (host network + exact symlink target mounts + lane_admin UID/GID)
+  docker rm -f site-mcp >/dev/null 2>&1 || true
+  docker run -dt \
+    --name site-mcp \
+    --network="host" \
+    --restart="unless-stopped" \
+    --user "${HOST_UID}:${HOST_GID}" \
+    --cpus="1.0" \
+    --memory="256m" \
+    -e PYTHONDONTWRITEBYTECODE=1 \
+    -e DOCKER_HOST="tcp://127.0.0.1:2375" \
+    -e SITE_ID="${SITE_ID}" \
+    -e MCP_AUTH_TOKEN="${MCP_AUTH_TOKEN}" \
+    -e LOG_DIR="/data/logs" \
+    -e PROXY_BIN="/opt/ros2/bin" \
+    -v /etc/passwd:/etc/passwd:ro \
+    -v /etc/group:/etc/group:ro \
+    -v "${BASE_DIR}/bin/site_server.py:/app/site_server.py:ro,Z" \
+    -v "${BASE_DIR}/logs:/app/logs:Z" \
+    -v "${HOST_LOG_DIR}:/data/logs:ro,Z" \
+    -v "${HOST_PROXY_BIN}:/opt/ros2/bin:ro,Z" \
+    -v "${HOST_SCRIPTS_DIR}:/ros2/runtime/scripts:ro,Z" \
+    "toll-site-mcp:${IMAGE_TAG}"
+
+  echo "[OK] site-mcp (${SITE_ID}, ${IMAGE_TAG}) running as lane_admin (${HOST_UID}:${HOST_GID}) on :8001"
+}
+
+_run_site_mcp "$@"
+unset -f _run_site_mcp
+
