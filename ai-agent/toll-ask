@@ -9,7 +9,7 @@ fi
 QUERY="$*"
 PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"model": "toll-ops-agent", "messages": [{"role": "user", "content": sys.argv[1]}]}))' "$QUERY")
 
-curl -sS --max-time 180 http://localhost:8000/v1/chat/completions \
+curl -sS --max-time 300 http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD" | python3 -c '
 import json, sys

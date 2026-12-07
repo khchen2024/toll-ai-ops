@@ -1,5 +1,6 @@
-import asyncio, glob, json, logging, os, re, time, yaml, zipfile, httpx, httpx2, psycopg
+import asyncio, glob, io, json, logging, os, re, tarfile, time, yaml, zipfile, httpx, httpx2, psycopg
 import xml.etree.ElementTree as ET
+import threading
 
 from logging.handlers import RotatingFileHandler
 from fastapi import FastAPI
@@ -34,6 +35,12 @@ def get_embedding(text: str) -> list[float]:
     r.raise_for_status()
     return r.json()["embedding"]
 
+CODE_AND_TEXT_EXTS = (
+    ".md", ".txt", ".log", ".yaml", ".yml", ".json", ".csv", ".xml",
+    ".py", ".cpp", ".cc", ".cxx", ".c", ".hpp", ".h", ".sh", ".bash",
+    ".sql", ".ini", ".conf", ".msg", ".srv"
+)
+
 def init_db():
     with psycopg.connect(DB_URL, autocommit=True) as conn:
         conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
@@ -42,32 +49,111 @@ def init_db():
                 id SERIAL PRIMARY KEY,
                 source TEXT,
                 kind TEXT,
+                status TEXT DEFAULT 'verified',
                 content TEXT UNIQUE,
+                trust_score INT DEFAULT 1,
+                usage_count INT DEFAULT 0,
+                last_used_at TIMESTAMPTZ DEFAULT NOW(),
                 embedding vector(768)
             );
         """)
+        conn.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'verified';")
+        conn.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS trust_score INT DEFAULT 1;")
+        conn.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS usage_count INT DEFAULT 0;")
+        conn.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ DEFAULT NOW();")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS qa_cache (
+                question TEXT PRIMARY KEY,
+                answer TEXT,
+                chunk_ids INT[],
+                embedding vector(768),
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+        conn.execute("ALTER TABLE qa_cache ADD COLUMN IF NOT EXISTS embedding vector(768);")
 
-CODE_AND_TEXT_EXTS = (
-            ".md", ".txt", ".log", ".yaml", ".yml", ".json", ".csv", ".xml",
-                ".py", ".cpp", ".cc", ".cxx", ".c", ".hpp", ".h", ".sh", ".bash", ".sql", ".ini", ".conf"
-                )
+
+def ingest_docs():
+    files = [p for p in glob.glob("/app/docs/**/*", recursive=True) if os.path.isfile(p)]
+    current_paths = set(files)
+
+    with psycopg.connect(DB_URL, autocommit=True) as conn:
+        # 1. Remove chunks from files deleted out of /app/docs
+        known = dict(conn.execute("SELECT path, mtime FROM doc_manifest").fetchall())
+        for old_path in set(known) - current_paths:
+            conn.execute("DELETE FROM knowledge_chunks WHERE source LIKE %s", (f"{os.path.basename(old_path)}%",))
+            conn.execute("DELETE FROM doc_manifest WHERE path = %s", (old_path,))
+
+        # 2. Only parse & embed files whose mtime or size changed
+        for path in files:
+            st = os.stat(path)
+            row = conn.execute("SELECT mtime, size FROM doc_manifest WHERE path = %s", (path,)).fetchone()
+            if row and row[0] == st.st_mtime and row[1] == st.st_size:
+                continue  # Unchanged: skip in <1ms!
+
+            # File is new or modified: purge stale chunks for this file first
+            conn.execute("DELETE FROM knowledge_chunks WHERE source LIKE %s", (f"{os.path.basename(path)}%",))
+
+            norm = path.replace("\\", "/")
+            is_code_folder = "/src/" in norm or "/code/" in norm or os.path.basename(path).upper().startswith("SRC.")
+
+            items = []
+            if path.lower().endswith(".zip"):
+                with zipfile.ZipFile(path) as z:
+                    for member in z.namelist():
+                        if not member.endswith("/"):
+                            items.append((f"{os.path.basename(path)}:{member}", z.read(member)))
+            elif path.lower().endswith((".tgz", ".tar.gz")):
+                with tarfile.open(path, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if member.isfile():
+                            fobj = tf.extractfile(member)
+                            if fobj:
+                                items.append((f"{os.path.basename(path)}:{member.name}", fobj.read()))
+            else:
+                with open(path, "rb") as f:
+                    items.append((path, f.read()))
+
+            for label, raw_bytes in items:
+                if is_code_folder and len(raw_bytes) > 512_000:
+                    continue
+                text = extract_text_from_bytes(label, raw_bytes)
+                if not text.strip():
+                    continue
+                kind = "code" if is_code_folder else "manual"
+                chunks = [text[i:i+1200] for i in range(0, len(text), 1000) if text[i:i+1200].strip()]
+                for chunk in chunks:
+                    emb = get_embedding(chunk)
+                    conn.execute(
+                        """
+                        INSERT INTO knowledge_chunks (source, kind, content, trust_score, embedding)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (content) DO NOTHING
+                        """,
+                        (os.path.basename(label), kind, chunk, 1, str(emb))
+                    )
+
+            conn.execute(
+                """
+                INSERT INTO doc_manifest (path, mtime, size) VALUES (%s, %s, %s)
+                ON CONFLICT (path) DO UPDATE SET mtime = EXCLUDED.mtime, size = EXCLUDED.size
+                """,
+                (path, st.st_mtime, st.st_size)
+            )
+
 
 def extract_text_from_bytes(name: str, data: bytes) -> str:
     low = name.lower()
-    # Skip build artifacts, binaries, and hidden git folders
     if any(skip in low for skip in ("/.git/", "/__pycache__/", "/build/", "/install/", "/node_modules/")):
         return ""
     if low.endswith(".pdf"):
-        import io
         reader = PdfReader(io.BytesIO(data))
         return "\n".join(p.extract_text() or "" for p in reader.pages)
     if low.endswith(".docx"):
-        import io
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             root = ET.fromstring(z.read("word/document.xml"))
         return "\n".join("".join(p.itertext()) for p in root.iter() if p.tag.endswith("}p"))
     if low.endswith(".pptx"):
-        import io
         slides = []
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             sfiles = sorted(
@@ -81,7 +167,6 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                     slides.append(f"[Slide {idx}] {txt}")
         return "\n".join(slides)
     if low.endswith(".xlsx"):
-        import io
         out = []
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             strings = []
@@ -107,81 +192,110 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
         raw = data.decode("utf-8", errors="ignore")
         clean = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
         return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", clean)).strip()
-    if low.endswith(CODE_AND_TEXT_EXTS):
-        # Prefix source code lines with file:line numbers so log tracebacks match exact line numbers!
+    if low.endswith(CODE_AND_TEXT_EXTS) or os.path.basename(name) == "CMakeLists.txt":
         lines = data.decode("utf-8", errors="ignore").splitlines()
         base = os.path.basename(name)
         return "\n".join(f"{base}:{i}: {line}" for i, line in enumerate(lines, 1))
     return ""
 
-def ingest_docs():
-    files = glob.glob("/app/docs/**/*.*", recursive=True)
-    with psycopg.connect(DB_URL, autocommit=True) as conn:
-        for path in files:
-            if not os.path.isfile(path):
-                continue
-            items = []
-            if path.lower().endswith(".zip"):
-                with zipfile.ZipFile(path) as z:
-                    for member in z.namelist():
-                        if not member.endswith("/"):
-                            items.append((f"{os.path.basename(path)}:{member}", z.read(member)))
-            else:
-                with open(path, "rb") as f:
-                    items.append((path, f.read()))
 
-            for label, raw_bytes in items:
-                text = extract_text_from_bytes(label, raw_bytes)
-                if not text.strip():
-                    continue
-                chunks = [text[i:i+1200] for i in range(0, len(text), 1000) if text[i:i+1200].strip()]
-                for chunk in chunks:
-                    exists = conn.execute("SELECT 1 FROM knowledge_chunks WHERE content = %s", (chunk,)).fetchone()
-                    if not exists:
-                        emb = get_embedding(chunk)
-                        conn.execute(
-                            "INSERT INTO knowledge_chunks (source, kind, content, embedding) VALUES (%s, %s, %s, %s)",
-                            (os.path.basename(label), "code" if label.lower().endswith((".cpp", ".py", ".sh", ".h", ".hpp")) else "manual", chunk, str(emb))
-                        )
 
-def search_knowledge(query: str, limit: int = 3, max_dist: float = 0.55) -> str:
+LAST_USED_IDS: list[int] = []
+LAST_QUERY: str = ""
+LAST_ANSWER: str = ""
+LAST_WAS_BAD: bool = False
+
+def search_knowledge(query: str, limit: int = 2, max_dist: float = 0.72) -> str:
+    global LAST_USED_IDS
     try:
         emb = get_embedding(query)
-        with psycopg.connect(DB_URL) as conn:
-            docs = conn.execute(
+        identifiers = re.findall(r"[A-Za-z_][A-Za-z0-9_.:-]{3,}", query)
+        stop = {"Why", "does", "throw", "what", "manual", "about", "connection", "recovery", "error", "file", "descriptor"}
+        specific = [w for w in identifiers if w not in stop and ("_" in w or ":" in w)]
+        generic = [w for w in identifiers if w not in stop and ("." in w or w[0].isupper())]
+        kw = (specific + generic)[0] if (specific or generic) else None
+
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            exact = []
+            if kw:
+                exact = conn.execute(
+                    """
+                    SELECT id, source, kind, content, trust_score
+                    FROM knowledge_chunks
+                    WHERE content ILIKE %s
+                    ORDER BY embedding <=> %s::vector ASC
+                    LIMIT %s
+                    """,
+                    (f"%{kw}%", str(emb), limit)
+                ).fetchall()
+
+            # 1. Verified engineer playbooks (approved via /approve)
+            playbooks = conn.execute(
                 """
-                SELECT source, kind, content
+                SELECT id, source, kind, content, trust_score
                 FROM knowledge_chunks
-                WHERE kind != 'code' AND (embedding <=> %s::vector) < %s
-                ORDER BY embedding <=> %s::vector
+                WHERE kind = 'playbook' AND status = 'verified' AND trust_score >= 0 AND (embedding <=> %s::vector) < %s
+                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC
                 LIMIT %s
                 """,
                 (str(emb), max_dist, str(emb), limit)
             ).fetchall()
+
+            # 2. Manuals, design docs, ICDs, PowerPoints
+            manuals = conn.execute(
+                """
+                SELECT id, source, kind, content, trust_score
+                FROM knowledge_chunks
+                WHERE kind = 'manual' AND (embedding <=> %s::vector) < %s
+                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC
+                LIMIT %s
+                """,
+                (str(emb), max_dist, str(emb), limit)
+            ).fetchall()
+
+            # 3. Source code chunks (SRC.tgz)
             code = conn.execute(
                 """
-                SELECT source, kind, content
+                SELECT id, source, kind, content, trust_score
                 FROM knowledge_chunks
                 WHERE kind = 'code' AND (embedding <=> %s::vector) < %s
-                ORDER BY embedding <=> %s::vector
+                ORDER BY embedding <=> %s::vector ASC
                 LIMIT %s
                 """,
                 (str(emb), max_dist, str(emb), limit)
             ).fetchall()
-        rows = docs + code
+
+            seen, rows = set(), []
+            for r in exact + playbooks + manuals + code:
+                if r[0] not in seen:
+                    seen.add(r[0])
+                    rows.append(r)
+
+            LAST_USED_IDS = [r[0] for r in rows]
+            if LAST_USED_IDS:
+                conn.execute(
+                    "UPDATE knowledge_chunks SET usage_count = usage_count + 1, last_used_at = NOW() WHERE id = ANY(%s)",
+                    (LAST_USED_IDS,)
+                )
         if not rows:
             return "None"
-        return "\n---\n".join(f"[{kind.upper()} | {src}]\n{cnt}" for src, kind, cnt in rows)
+        return "\n---\n".join(f"[{kind.upper()} | {src}]\n{cnt}" for _, src, kind, cnt, _ in rows)
     except Exception as e:
         return f"(Knowledge lookup skipped: {e})"
 
-def save_resolution(summary: str):
+
+def save_resolution(summary: str, trust: int = 2):
     emb = get_embedding(summary)
     with psycopg.connect(DB_URL, autocommit=True) as conn:
         conn.execute(
-            "INSERT INTO knowledge_chunks (source, kind, content, embedding) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
-            ("verified-resolution", "playbook", summary, str(emb))
+            """
+            INSERT INTO knowledge_chunks (source, kind, content, trust_score, embedding)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (content) DO UPDATE SET trust_score = knowledge_chunks.trust_score + 1, last_used_at = NOW()
+            """,
+            ("verified-resolution", "playbook", summary, trust, str(emb))
         )
+
 
 def ingest_url(url: str) -> int:
     r = httpx.get(url, follow_redirects=True, timeout=30)
@@ -319,14 +433,17 @@ TOOLS_SCHEMA = [
 
 @app.on_event("startup")
 def startup():
-    for _ in range(15):
-        try:
-            init_db()
-            ingest_docs()
-            logger.info("Database initialized and docs indexed.")
-            break
-        except Exception:
-            time.sleep(2)
+    def _bg_init():
+        for _ in range(15):
+            try:
+                init_db()
+                ingest_docs()
+                logger.info("Database initialized and docs indexed.")
+                break
+            except Exception as e:
+                logger.warning("Startup init retry: %s", e)
+                time.sleep(2)
+    threading.Thread(target=_bg_init, daemon=True).start()
 
 @app.get("/health")
 def health():
@@ -342,7 +459,10 @@ class ChatRequest(BaseModel):
 
 @app.post("/v1/chat/completions")
 async def chat(req: ChatRequest):
+    global LAST_QUERY, LAST_ANSWER
     user_msg = req.messages[-1]["content"]
+    q_clean = user_msg.strip()
+    q_low = q_clean.lower()
 
     if user_msg.strip().startswith("/learn "):
         lesson = user_msg.strip()[7:].strip()
@@ -356,8 +476,87 @@ async def chat(req: ChatRequest):
         return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"INDEXED {count} CHUNKS FROM: {target_url}"}, "finish_reason": "stop"}]}
 
     if user_msg.strip() == "/reindex":
-        ingest_docs()
-        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "REINDEXED /app/docs"}, "finish_reason": "stop"}]}
+          ingest_docs()
+          return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "REINDEXED /app/docs"}, "finish_reason": "stop"}]}
+      
+    # /good -> boost trust_score (+1) on chunks used in the last answer
+    if q_low == "/good":
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            if LAST_USED_IDS:
+                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score + 1, last_used_at = NOW() WHERE id = ANY(%s)", (LAST_USED_IDS,))
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Verified (+1 trust on {len(LAST_USED_IDS)} chunks)."}, "finish_reason": "stop"}]}
+
+    global LAST_QUERY, LAST_ANSWER, LAST_WAS_BAD
+
+    # /bad -> penalize trust_score (-2), evict from qa_cache, and arm LAST_WAS_BAD for /fix
+    if q_low == "/bad":
+        LAST_WAS_BAD = True
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            if LAST_USED_IDS:
+                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score - 2 WHERE id = ANY(%s)", (LAST_USED_IDS,))
+            if LAST_QUERY:
+                conn.execute("DELETE FROM qa_cache WHERE question = %s", (LAST_QUERY,))
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Marked bad (-2 trust) and evicted from cache. Run '/fix <correct resolution>' to save the true fix."}, "finish_reason": "stop"}]}
+
+    # /fix <resolution> -> pairs with LAST_QUERY only if preceded by /bad; otherwise saves standalone rule
+    if q_low.startswith("/fix "):
+        fix_text = q_clean[5:].strip()
+        entry = f"Symptom: {LAST_QUERY}\nVerified Fix: {fix_text}" if (LAST_WAS_BAD and LAST_QUERY) else fix_text
+        LAST_WAS_BAD = False
+        emb = get_embedding(entry)
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO knowledge_chunks (source, kind, status, content, trust_score, embedding) VALUES (%s, 'playbook', 'pending_review', %s, 2, %s) ON CONFLICT (content) DO NOTHING",
+                ("engineer-fix", entry, str(emb))
+            )
+            if LAST_QUERY:
+                conn.execute("DELETE FROM qa_cache WHERE question = %s", (LAST_QUERY,))
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Saved candidate playbook (pending weekly review):\n{entry}"}, "finish_reason": "stop"}]}
+
+    # /consolidate -> prune dead notes & export pending_review.md into /app/logs/pending_review.md
+    if q_low == "/consolidate":
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            pruned = conn.execute("DELETE FROM knowledge_chunks WHERE kind = 'playbook' AND trust_score <= 0 AND last_used_at < NOW() - INTERVAL '30 days'").rowcount
+            pending = conn.execute("SELECT id, content, trust_score FROM knowledge_chunks WHERE status = 'pending_review' ORDER BY id ASC").fetchall()
+        md_lines = ["# Pending Playbook Review (Run `/approve <id>` or `/reject <id>`)\n"]
+        for pid, pcnt, pscore in pending:
+            md_lines.append(f"## ID {pid} (trust={pscore})\n```text\n{pcnt}\n```\n")
+        review_path = "/app/logs/pending_review.md"
+        with open(review_path, "w") as f:
+            f.write("\n".join(md_lines) if pending else "# No pending items for review.\n")
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Consolidated: pruned {pruned} stale notes; {len(pending)} items ready in /opt/ai-stack/logs/pending_review.md"}, "finish_reason": "stop"}]}
+
+    # /pending -> list all unreviewed candidate playbooks directly in terminal output
+    if q_low == "/pending":
+        with psycopg.connect(DB_URL) as conn:
+            pending = conn.execute(
+                "SELECT id, content, trust_score FROM knowledge_chunks WHERE status = 'pending_review' ORDER BY id ASC"
+            ).fetchall()
+        if not pending:
+            msg_out = "No pending playbooks for review."
+        else:
+            lines = ["Pending Playbooks (Run `/approve <id...>` or `/reject <id...>`):"]
+            for pid, pcnt, pscore in pending:
+                lines.append(f"\n--- ID {pid} (trust={pscore}) ---\n{pcnt}")
+            msg_out = "\n".join(lines)
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": msg_out}, "finish_reason": "stop"}]}
+
+    # /approve <id...> -> promote one or more IDs to 'verified'
+    if q_low.startswith("/approve "):
+        ids = [int(x) for x in q_clean.split()[1:] if x.isdigit()]
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            conn.execute(
+                "UPDATE knowledge_chunks SET status = 'verified', trust_score = GREATEST(trust_score, 3) WHERE id = ANY(%s)",
+                (ids,)
+            )
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Approved playbook IDs {ids} -> status='verified'."}, "finish_reason": "stop"}]}
+
+    # /reject <id...> -> delete one or more rejected IDs
+    if q_low.startswith("/reject "):
+        ids = [int(x) for x in q_clean.split()[1:] if x.isdigit()]
+        with psycopg.connect(DB_URL, autocommit=True) as conn:
+            conn.execute("DELETE FROM knowledge_chunks WHERE id = ANY(%s)", (ids,))
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Deleted rejected playbook IDs {ids}."}, "finish_reason": "stop"}]}
 
     # Fast path: "@<site_id|all> <action> [args]"
     # Examples:
@@ -400,7 +599,7 @@ async def chat(req: ChatRequest):
             async with httpx2.AsyncClient(timeout=180) as client:
                 resp = await client.post(
                     f"{OLLAMA_URL}/api/chat",
-                    json={"model": MODEL_NAME, "messages": [{"role": "user", "content": prompt}], "options": {"temperature": 0}, "stream": False}
+                    json={"model": MODEL_NAME, "messages": [{"role": "user", "content": prompt}], "options": {"temperature": 0.15, "repeat_penalty": 1.15, "num_ctx": 8192, "num_predict": 1024}, "stream": False}
                 )
                 analysis = resp.json().get("message", {}).get("content", "")
             combined = f"{analysis}\n\n--- RAW SCANS ---\n{combined}"
@@ -409,25 +608,46 @@ async def chat(req: ChatRequest):
 
 
     sites = list(load_sites().keys())
+    q_emb = get_embedding(q_clean)
+    with psycopg.connect(DB_URL) as conn:
+        cached = conn.execute(
+            """
+            SELECT answer FROM qa_cache
+            WHERE question = %s OR (embedding IS NOT NULL AND (embedding <=> %s::vector) < 0.12)
+            ORDER BY (question = %s) DESC, (embedding <=> %s::vector) ASC
+            LIMIT 1
+            """,
+            (q_clean, str(q_emb), q_clean, str(q_emb))
+        ).fetchone()
+        if cached:
+            return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"[CACHED]\n{cached[0]}"}, "finish_reason": "stop"}]}
+
     kb_context = search_knowledge(user_msg)
     system_prompt = (
-        "You are a raw-log retrieval router for toll lane engineers.\n"
+        "You are a toll lane engineering assistant and raw-log retrieval router.\n"
         "RULES:\n"
-        "1. NEVER paraphrase, rewrite, or summarize log lines.\n"
-        "2. Output verbatim raw tool output inside a single ```text block.\n"
-        "3. Below the code block, add at most 2 terse bullet lines noting any matching manual/ICD rule or past fix (or 'Manual match: None').\n"
-        "4. No greetings, no Markdown tables, no conversational filler.\n\n"
+        "1. NEVER paraphrase, rewrite, or summarize raw log lines.\n"
+        "2. When quoting raw logs or code snippets, put them inside a ```text block.\n"
+        "3. Cite the exact [MANUAL | filename] and [CODE | filename:line] sources provided in Context. "
+        "Only say 'Manual match: None' if no [MANUAL] block appears in Context.\n"
+        "4. Be concise and technical. No greetings or conversational filler.\n\n"
         f"Configured sites: {sites}\nContext:\n{kb_context}"
     )
 
     messages = [{"role": "system", "content": system_prompt}] + req.messages
 
-    async with httpx2.AsyncClient(timeout=180) as client:
-        for _ in range(5):
-            resp = await client.post(
-                f"{OLLAMA_URL}/api/chat",
-                json={"model": MODEL_NAME, "messages": messages, "tools": TOOLS_SCHEMA, "options": {"temperature": 0}, "stream": False, }
-            )
+    mentions_site = any(s.lower() in user_msg.lower() for s in sites) or any( w in user_msg.lower() for w in ("site", "lane", "plaza", "utility", "utilities", "anomalies", "vsn"))
+    payload = {
+                "model": MODEL_NAME,
+                "messages": messages,
+                "options": {"temperature": 0.15, "repeat_penalty": 1.15, "num_ctx": 4096, "num_predict": 350},
+                "stream": False,
+    }
+    if mentions_site:
+        payload["tools"] = TOOLS_SCHEMA
+
+    async with httpx2.AsyncClient(timeout=240) as client:
+            resp = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
             data = resp.json()
             logger.info("Ollama reply: %s", json.dumps(data)[:1500])
             if resp.status_code != 200 or "error" in data:
@@ -450,6 +670,14 @@ async def chat(req: ChatRequest):
 
 
             if not msg.get("tool_calls"):
+                ans = msg.get("content", "")
+                LAST_QUERY = q_clean
+                LAST_ANSWER = ans
+                with psycopg.connect(DB_URL, autocommit=True) as conn:
+                     conn.execute(
+                    "INSERT INTO qa_cache (question, answer, chunk_ids, embedding) VALUES (%s, %s, %s, %s) ON CONFLICT (question) DO UPDATE SET answer = EXCLUDED.answer, embedding = EXCLUDED.embedding",
+                    (q_clean, ans, LAST_USED_IDS, str(q_emb))
+                )
                 return {
                     "id": "chatcmpl-local",
                     "object": "chat.completion",
@@ -472,26 +700,6 @@ async def chat(req: ChatRequest):
                     "object": "chat.completion",
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": final_text}, "finish_reason": "stop"}]
                 }
-
-#            for tc in msg["tool_calls"]:
-#                fn_name = tc["function"]["name"]
-#                fn_args = tc["function"]["arguments"]
-#                if isinstance(fn_args, str):
-#                    fn_args = json.loads(fn_args)
-#                site_id = fn_args.pop("site_id", "")
-#                tool_out = await call_remote_mcp(site_id, fn_name, fn_args)
-#                messages.append({"role": "tool", "content": tool_out})
-
-#            for tc in msg["tool_calls"]:
-#                fn_args = tc["function"]["arguments"]
-#                if isinstance(fn_args, str):
-#                    fn_args = json.loads(fn_args)
-#                site_id = fn_args.get("site_id", "")
-#                tool_name = fn_args.get("tool_name", "")
-#                raw_inner = fn_args.get("args_json", "{}")
-#                inner_args = json.loads(raw_inner) if isinstance(raw_inner, str) else raw_inner
-#                tool_out = await call_remote_mcp(site_id, tool_name, inner_args)
-#                messages.append({"role": "tool", "content": tool_out})
 
     return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Max tool steps reached."}, "finish_reason": "stop"}]}
 
