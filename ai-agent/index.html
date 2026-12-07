@@ -1,0 +1,93 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Toll AI Operations Copilot</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; display: flex; flex-direction: column; height: 100vh; }
+  header { background: #1e293b; padding: 12px 20px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 16px; margin: 0; color: #38bdf8; }
+  .quick-bar { background: #1e293b; padding: 8px 20px; border-bottom: 1px solid #334155; display: flex; gap: 8px; flex-wrap: wrap; }
+  .quick-bar button { background: #334155; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  .quick-bar button:hover { background: #475569; }
+  #chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 85%; padding: 12px 16px; border-radius: 10px; line-height: 1.5; white-space: pre-wrap; font-size: 14px; }
+  .user { align-self: flex-end; background: #0284c7; color: #fff; }
+  .bot { align-self: flex-start; background: #1e293b; border: 1px solid #334155; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .fb-bar { margin-top: 8px; display: flex; gap: 6px; }
+  .fb-bar button { background: #0f172a; color: #94a3b8; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; cursor: pointer; font-size: 11px; }
+  .fb-bar button:hover { color: #fff; border-color: #38bdf8; }
+  footer { background: #1e293b; padding: 12px 20px; border-top: 1px solid #334155; display: flex; gap: 10px; }
+  input { flex: 1; background: #0f172a; color: #fff; border: 1px solid #475569; border-radius: 8px; padding: 10px 14px; font-size: 14px; }
+  button.send { background: #0284c7; color: #fff; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Toll AI Operations Copilot</h1>
+  <div style="display:flex;align-items:center;gap:14px;">
+    <span style="font-size:12px;color:#94a3b8;">Fast-Path MCP + Hybrid RAG</span>
+    <a href="/brief" target="_blank" style="background:#334155;color:#38bdf8;text-decoration:none;border:1px solid #475569;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:600;">Help / Overview</a>
+  </div>
+</header>
+<div class="quick-bar">
+  <button onclick="sendCmd('@199 chk')">@199 chk</button>
+  <button onclick="sendCmd('@199 anomalies')">@199 anomalies</button>
+  <button onclick="sendCmd('@199 list')">@199 list</button>
+  <button onclick="sendCmd('@all anomalies')">@all anomalies</button>
+  <button onclick="sendCmd('/pending')">/pending</button>
+</div>
+<div id="chat"></div>
+<footer>
+  <input id="q" placeholder="Ask about DVAS, manuals, code, or run @199 chk / @all anomalies..." onkeydown="if(event.key==='Enter') sendMsg()">
+  <button class="send" onclick="sendMsg()">Send</button>
+</footer>
+<script>
+const sid = 'web-' + Math.random().toString(36).slice(2);
+const box = document.getElementById('chat');
+
+function appendMsg(text, cls, withFb=false) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.textContent = text;
+  if (withFb) {
+    const fb = document.createElement('div');
+    fb.className = 'fb-bar';
+    fb.innerHTML = `<button onclick="sendCmd('/good')">Good (/good)</button>
+                    <button onclick="sendCmd('/bad')">Bad (/bad)</button>
+                    <button onclick="const f=prompt('Enter verified fix:'); if(f) sendCmd('/fix '+f)">Add Fix (/fix)</button>`;
+    div.appendChild(fb);
+  }
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+async function sendCmd(cmd) {
+  document.getElementById('q').value = cmd;
+  await sendMsg();
+}
+
+async function sendMsg() {
+  const inp = document.getElementById('q');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  appendMsg(text, 'user');
+  const waitDiv = appendMsg('Running...', 'bot');
+  try {
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Session-ID': sid},
+      body: JSON.stringify({messages: [{role: 'user', content: text}]})
+    });
+    const data = await r.json();
+
+    waitDiv.remove();
+    appendMsg(data.choices[0].message.content, 'bot', !text.startsWith('/') && !text.startsWith('@'));
+  } catch (e) {
+    waitDiv.textContent = 'Error: ' + e;
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Toll Lane Operations AI Copilot — Executive Brief</title>
+<style>
+  @page { size: letter; margin: 0.5in; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: #1e293b;
+    background: #ffffff;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 28px 36px;
+    line-height: 1.45;
+  }
+  .header {
+    border-bottom: 3px solid #0284c7;
+    padding-bottom: 14px;
+    margin-bottom: 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+  }
+  .header h1 { margin: 0; font-size: 24px; color: #0f172a; }
+  .header .sub { font-size: 13px; color: #475569; margin-top: 4px; }
+  .badge {
+    background: #e0f2fe;
+    color: #0369a1;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid #bae6fd;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 22px;
+  }
+  .kpi {
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-top: 3px solid #0284c7;
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .kpi .val { font-size: 20px; font-weight: 700; color: #0284c7; }
+  .kpi .lbl { font-size: 12px; font-weight: 600; color: #334155; margin-top: 2px; }
+  .kpi .desc { font-size: 11px; color: #64748b; margin-top: 4px; }
+  h2 {
+    font-size: 15px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #0f172a;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 4px;
+    margin-top: 20px;
+    margin-bottom: 10px;
+  }
+  p { font-size: 13.5px; margin: 0 0 12px 0; color: #334155; }
+  .arch {
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 14px;
+    margin-bottom: 18px;
+    display: grid;
+    grid-template-columns: 1fr auto 1.2fr auto 1fr;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+  .box {
+    background: #ffffff;
+    border: 1px solid #94a3b8;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+  }
+  .box strong { display: block; color: #0f172a; font-size: 13px; margin-bottom: 4px; }
+  .box span { display: block; color: #475569; font-size: 11px; }
+  .arrow { font-weight: 700; color: #0284c7; font-size: 18px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    margin-bottom: 18px;
+  }
+  th {
+    background: #0f172a;
+    color: #ffffff;
+    text-align: left;
+    padding: 8px 10px;
+    font-weight: 600;
+  }
+  td {
+    border: 1px solid #cbd5e1;
+    padding: 8px 10px;
+    vertical-align: top;
+  }
+  tr:nth-child(even) td { background: #f8fafc; }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  ul { margin: 0; padding-left: 18px; font-size: 12.5px; color: #334155; }
+  li { margin-bottom: 6px; }
+  .footer {
+    margin-top: 20px;
+    padding-top: 10px;
+    border-top: 1px solid #e2e8f0;
+    font-size: 11px;
+    color: #64748b;
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div>
+    <h1>Toll Lane Operations AI Copilot</h1>
+    <div class="sub">Self-Hosted Tier-1 Diagnostic &amp; Engineering Knowledge Assistant</div>
+  </div>
+  <div class="badge">100% On-Premise &bull; $0 Licensing</div>
+</div>
+
+<p>
+  <strong>Executive Summary:</strong> We have built and deployed an internal, self-hosted AI Operations Copilot on our existing RHEL 9.7 infrastructure. It accelerates toll-lane incident diagnosis by uniting <strong>sub-second remote plaza health checks</strong> with <strong>instant, citation-backed search across design manuals, PowerPoints, SOPs, and C++/Python source code</strong>—with zero external cloud exposure and zero software licensing costs.
+</p>
+
+<div class="kpi-grid">
+  <div class="kpi">
+    <div class="val">$0 / yr</div>
+    <div class="lbl">Software &amp; API Cost</div>
+    <div class="desc">Runs 100% on existing CPU server hardware using open-source models.</div>
+  </div>
+  <div class="kpi">
+    <div class="val">100% Local</div>
+    <div class="lbl">Air-Gapped Privacy</div>
+    <div class="desc">Zero source code, IP addresses, or lane logs ever leave our network.</div>
+  </div>
+  <div class="kpi">
+    <div class="val">&lt; 0.3 sec</div>
+    <div class="lbl">Fast-Path &amp; Cache Speed</div>
+    <div class="desc">Instant plaza anomaly sweeps and cached engineering Q&amp;A responses.</div>
+  </div>
+  <div class="kpi">
+    <div class="val">Read-Only</div>
+    <div class="lbl">Out-of-Band Safety</div>
+    <div class="desc">Never touches live lane framing; destructive commands hard-blocked.</div>
+  </div>
+</div>
+
+<h2>System Architecture (How It Works)</h2>
+<div class="arch">
+  <div class="box">
+    <strong>1. Engineer Interface</strong>
+    <span>Multi-User Web Portal &amp; CLI</span>
+    <span>One-click plaza checks &amp; Q&amp;A</span>
+  </div>
+  <div class="arrow">&rarr;</div>
+  <div class="box">
+    <strong>2. AI Orchestrator &amp; Memory</strong>
+    <span>Python Router + PostgreSQL (pgvector)</span>
+    <span>Manuals, PPTX, C++/Python Code &amp; Verified Fixes</span>
+  </div>
+  <div class="arrow">&rarr;</div>
+  <div class="box">
+    <strong>3. Local AI &amp; Edge Plazas</strong>
+    <span>Ollama Local Models + Remote MCP</span>
+    <span>Read-only log scans &amp; safe diagnostics</span>
+  </div>
+</div>
+
+<h2>AI &amp; Software Components Engaged (Plain-English Breakdown)</h2>
+<table>
+  <thead>
+    <tr>
+      <th style="width:24%;">Component</th>
+      <th style="width:24%;">Role in Plain English</th>
+      <th style="width:52%;">Function, Governance &amp; Data Handling</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>qwen2.5-coder:7b</strong><br><em>(via Ollama)</em></td>
+      <td><strong>The Reader &amp; Writer</strong><br>("The Brain")</td>
+      <td>A technical AI model running locally on our server CPU. It reads only the relevant manual slides and source code retrieved for a question and drafts clear troubleshooting steps. It is <strong>stateless</strong>—it never trains on or retains company data.</td>
+    </tr>
+    <tr>
+      <td><strong>nomic-embed-text</strong><br><em>(via Ollama)</em></td>
+      <td><strong>The Search Indexer</strong><br>("The Librarian")</td>
+      <td>Translates PDFs, PowerPoint decks, Word SOPs, and source files into numerical search fingerprints so engineers find exact matches by meaning, even when using different wording.</td>
+    </tr>
+    <tr>
+      <td><strong>PostgreSQL + pgvector</strong></td>
+      <td><strong>The Knowledge Database</strong><br>("The Filing Cabinet")</td>
+      <td>The <strong>only</strong> permanent storage in the system. Holds indexed documentation, code chunks, approved team resolutions, and cached answers inside our internal network.</td>
+    </tr>
+    <tr>
+      <td><strong>agent.py &amp; site-mcp</strong></td>
+      <td><strong>Automation &amp; Guardrails</strong><br>("The Traffic Cop")</td>
+      <td>Custom Python services that run sub-second health sweeps across toll plazas, enforce strict read-only command allow/deny lists, and route human feedback.</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="two-col">
+  <div>
+    <h2>Governance &amp; Operational Guardrails</h2>
+    <ul>
+      <li><strong>Zero Production Interference:</strong> Operates strictly out-of-band; never sits inside real-time transaction or sensor loops.</li>
+      <li><strong>Hard-Blocked Destructive Actions:</strong> Protocol-level denylist blocks <code>kill_lane</code>, <code>failover</code>, <code>power_switch</code>, and node restarts.</li>
+      <li><strong>Human-Gated Learning:</strong> Engineer-submitted fixes remain quarantined in a review queue until approved by a lead engineer during a 5-minute weekly review.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Current Status &amp; Next Steps</h2>
+    <ul>
+      <li><strong>Completed &amp; Verified:</strong> Multi-user web portal, sub-second plaza log anomaly scanning, hybrid manual + C++/Python Q&amp;A with exact slide/line citations, and repeat-answer caching.</li>
+      <li><strong>Immediate Next Step:</strong> Onboard additional toll plazas into site configuration and begin a controlled pilot with field and software support engineers.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="footer">
+  <span>Internal Engineering Brief &bull; Toll Lane AI Operations Stack (v1.1)</span>
+  <span>Self-Hosted RHEL 9.7 Architecture</span>
+</div>
+
+</body>
+</html>

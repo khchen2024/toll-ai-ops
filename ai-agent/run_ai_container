@@ -38,7 +38,7 @@ docker run -d \
   --network ai-net \
   -p 8000:8000 \
   --env-file "${BASE_DIR}/config/ai_stack.env" \
-  -v "${BASE_DIR}/bin/agent.py:/app/agent.py:ro,Z" \
+  -v "${BASE_DIR}/bin:/app" \
   -v "${BASE_DIR}/config:/app/config:ro,Z" \
   -v "${BASE_DIR}/docs:/app/docs:ro,Z" \
   -v "${BASE_DIR}/logs:/app/logs:Z" \

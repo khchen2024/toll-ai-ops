@@ -3,11 +3,14 @@ import xml.etree.ElementTree as ET
 import threading
 
 from logging.handlers import RotatingFileHandler
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
+from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from pypdf import PdfReader
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+
 
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 MODEL_NAME = os.getenv("MODEL_NAME", "qwen2.5:14b")
@@ -23,6 +26,20 @@ handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"
 logger.addHandler(handler)
 
 app = FastAPI()
+
+# Per-session state so parallel web users + CLI toll-ask never overwrite each other's /good, /bad, /fix context
+USER_STATE: dict[str, dict] = {}
+
+def get_session(sid: str) -> dict:
+    return USER_STATE.setdefault(sid, {"used_ids": [], "query": "", "answer": "", "was_bad": False})
+
+@app.get("/")
+async def web_ui():
+    return FileResponse("/app/index.html")
+
+@app.get("/brief")
+async def executive_brief():
+    return FileResponse("/app/brief.html", headers={"Cache-Control": "no-store"})
 
 def load_sites() -> dict:
     if not os.path.exists("/app/config/sites.yaml"):
@@ -199,14 +216,7 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
     return ""
 
 
-
-LAST_USED_IDS: list[int] = []
-LAST_QUERY: str = ""
-LAST_ANSWER: str = ""
-LAST_WAS_BAD: bool = False
-
-def search_knowledge(query: str, limit: int = 2, max_dist: float = 0.72) -> str:
-    global LAST_USED_IDS
+def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: float = 0.72) -> str:
     try:
         emb = get_embedding(query)
         identifiers = re.findall(r"[A-Za-z_][A-Za-z0-9_.:-]{3,}", query)
@@ -271,12 +281,13 @@ def search_knowledge(query: str, limit: int = 2, max_dist: float = 0.72) -> str:
                     seen.add(r[0])
                     rows.append(r)
 
-            LAST_USED_IDS = [r[0] for r in rows]
-            if LAST_USED_IDS:
-                conn.execute(
-                    "UPDATE knowledge_chunks SET usage_count = usage_count + 1, last_used_at = NOW() WHERE id = ANY(%s)",
-                    (LAST_USED_IDS,)
-                )
+            st = get_session(sid)
+            st["used_ids"] = [r[0] for r in rows]
+            if st["used_ids"]:
+               conn.execute(
+                  "UPDATE knowledge_chunks SET usage_count = usage_count + 1, last_used_at = NOW() WHERE id = ANY(%s)",
+                 (st["used_ids"],)
+               )
         if not rows:
             return "None"
         return "\n---\n".join(f"[{kind.upper()} | {src}]\n{cnt}" for _, src, kind, cnt, _ in rows)
@@ -458,8 +469,8 @@ class ChatRequest(BaseModel):
     messages: list[dict]
 
 @app.post("/v1/chat/completions")
-async def chat(req: ChatRequest):
-    global LAST_QUERY, LAST_ANSWER
+async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
+    st = get_session(x_session_id)
     user_msg = req.messages[-1]["content"]
     q_clean = user_msg.strip()
     q_low = q_clean.lower()
@@ -482,35 +493,34 @@ async def chat(req: ChatRequest):
     # /good -> boost trust_score (+1) on chunks used in the last answer
     if q_low == "/good":
         with psycopg.connect(DB_URL, autocommit=True) as conn:
-            if LAST_USED_IDS:
-                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score + 1, last_used_at = NOW() WHERE id = ANY(%s)", (LAST_USED_IDS,))
-        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Verified (+1 trust on {len(LAST_USED_IDS)} chunks)."}, "finish_reason": "stop"}]}
+            if st["used_ids"]:
+                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score + 1, last_used_at = NOW() WHERE id = ANY(%s)", (st["used_ids"],))
+        return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Verified (+1 trust on {len(st['used_ids'])} chunks)."}, "finish_reason": "stop"}]}
 
-    global LAST_QUERY, LAST_ANSWER, LAST_WAS_BAD
 
-    # /bad -> penalize trust_score (-2), evict from qa_cache, and arm LAST_WAS_BAD for /fix
+    # /bad -> penalize trust_score (-2), evict from qa_cache, and arm st["was_bad"] for /fix
     if q_low == "/bad":
-        LAST_WAS_BAD = True
+        st["was_bad"] = True
         with psycopg.connect(DB_URL, autocommit=True) as conn:
-            if LAST_USED_IDS:
-                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score - 2 WHERE id = ANY(%s)", (LAST_USED_IDS,))
-            if LAST_QUERY:
-                conn.execute("DELETE FROM qa_cache WHERE question = %s", (LAST_QUERY,))
+            if st["used_ids"]:
+                conn.execute("UPDATE knowledge_chunks SET trust_score = trust_score - 2 WHERE id = ANY(%s)", (st["used_ids"],))
+            if st["query"]:
+                conn.execute("DELETE FROM qa_cache WHERE question = %s", (st["query"],))
         return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Marked bad (-2 trust) and evicted from cache. Run '/fix <correct resolution>' to save the true fix."}, "finish_reason": "stop"}]}
 
-    # /fix <resolution> -> pairs with LAST_QUERY only if preceded by /bad; otherwise saves standalone rule
+    # /fix <resolution> -> pairs with st["query"] only if preceded by /bad; otherwise saves standalone rule
     if q_low.startswith("/fix "):
         fix_text = q_clean[5:].strip()
-        entry = f"Symptom: {LAST_QUERY}\nVerified Fix: {fix_text}" if (LAST_WAS_BAD and LAST_QUERY) else fix_text
-        LAST_WAS_BAD = False
+        entry = f"Symptom: {st['query']}\nVerified Fix: {fix_text}" if (st["was_bad"] and st["query"]) else fix_text
+        st["was_bad"] = False
         emb = get_embedding(entry)
         with psycopg.connect(DB_URL, autocommit=True) as conn:
             conn.execute(
                 "INSERT INTO knowledge_chunks (source, kind, status, content, trust_score, embedding) VALUES (%s, 'playbook', 'pending_review', %s, 2, %s) ON CONFLICT (content) DO NOTHING",
                 ("engineer-fix", entry, str(emb))
             )
-            if LAST_QUERY:
-                conn.execute("DELETE FROM qa_cache WHERE question = %s", (LAST_QUERY,))
+            if st["query"]:
+                conn.execute("DELETE FROM qa_cache WHERE question = %s", (st["query"],))
         return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Saved candidate playbook (pending weekly review):\n{entry}"}, "finish_reason": "stop"}]}
 
     # /consolidate -> prune dead notes & export pending_review.md into /app/logs/pending_review.md
@@ -622,7 +632,7 @@ async def chat(req: ChatRequest):
         if cached:
             return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"[CACHED]\n{cached[0]}"}, "finish_reason": "stop"}]}
 
-    kb_context = search_knowledge(user_msg)
+    kb_context = search_knowledge(user_msg, sid=x_session_id)
     system_prompt = (
         "You are a toll lane engineering assistant and raw-log retrieval router.\n"
         "RULES:\n"
@@ -671,12 +681,12 @@ async def chat(req: ChatRequest):
 
             if not msg.get("tool_calls"):
                 ans = msg.get("content", "")
-                LAST_QUERY = q_clean
-                LAST_ANSWER = ans
+                st["query"] = q_clean
+                st["answer"] = ans
                 with psycopg.connect(DB_URL, autocommit=True) as conn:
                      conn.execute(
                     "INSERT INTO qa_cache (question, answer, chunk_ids, embedding) VALUES (%s, %s, %s, %s) ON CONFLICT (question) DO UPDATE SET answer = EXCLUDED.answer, embedding = EXCLUDED.embedding",
-                    (q_clean, ans, LAST_USED_IDS, str(q_emb))
+                    (q_clean, ans, st["used_ids"], str(q_emb))
                 )
                 return {
                     "id": "chatcmpl-local",
