@@ -39,9 +39,9 @@ if ! docker ps -a --format '{{.Names}}' | grep -qx 'ollama'; then
   docker run -d --name ollama \
     --network ai-net \
     --restart unless-stopped \
-    --cpuset-cpus="0-15" \
+    --cpuset-cpus="0-31" \
     -p 127.0.0.1:11434:11434 \
-    -e OLLAMA_NUM_THREAD=16 \
+    -e OLLAMA_NUM_THREAD=32 \
     -e OLLAMA_MAX_LOADED_MODELS=2 \
     -e OLLAMA_KEEP_ALIVE=24h \
     -v "${STACK_DIR}/data/ollama:/root/.ollama" \

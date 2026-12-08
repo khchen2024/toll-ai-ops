@@ -471,6 +471,14 @@ class ChatRequest(BaseModel):
     messages: list[dict]
     
 def detect_lang(text: str) -> str:
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "ko"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    if text.isascii():
+        return "en"
     try:
         return detect(text)
     except Exception:
@@ -478,6 +486,7 @@ def detect_lang(text: str) -> str:
 
 @app.post("/v1/chat/completions")
 async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
+
     lang_directive = "\n\n[IMPORTANT: Detect the exact language of the user's question above and respond strictly in that same language, keeping code symbols, filenames, and commands verbatim.]"
     st = get_session(x_session_id)
     user_msg = req.messages[-1]["content"]
@@ -655,7 +664,21 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
         f"Configured sites: {sites}\nContext:\n{kb_context}"
     )
 
-    messages = [{"role": "system", "content": system_prompt}] + req.messages
+    LANG_NAMES = {
+        "en": "English",
+        "zh": "Chinese (中文)",
+        "es": "Spanish (Español)",
+        "fr": "French (Français)",
+        "de": "German (Deutsch)",
+        "ja": "Japanese (日本語)",
+        "ko": "Korean (한국어)",
+    }
+    target_lang = LANG_NAMES.get(q_lang, q_lang)
+    lang_directive = f"\n\n[CRITICAL INSTRUCTION: You MUST write your entire response strictly in {target_lang}, regardless of what language appears in the Context snippets above. Keep code symbols, filenames, and commands verbatim.]"
+
+    messages = [{"role": "system", "content": system_prompt}] + req.messages[:-1] + [
+        {"role": "user", "content": user_msg + lang_directive}
+    ]
 
     mentions_site = any(s.lower() in user_msg.lower() for s in sites) or any( w in user_msg.lower() for w in ("site", "lane", "plaza", "utility", "utilities", "anomalies", "vsn"))
     payload = {
