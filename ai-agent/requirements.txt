@@ -6,4 +6,4 @@ psycopg[binary]
 pgvector
 pypdf
 mcp
-
+langdetect

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from langdetect import detect
 
 
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
@@ -71,7 +72,7 @@ def init_db():
                 trust_score INT DEFAULT 1,
                 usage_count INT DEFAULT 0,
                 last_used_at TIMESTAMPTZ DEFAULT NOW(),
-                embedding vector(768)
+                embedding vector(1024)
             );
         """)
         conn.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'verified';")
@@ -83,11 +84,12 @@ def init_db():
                 question TEXT PRIMARY KEY,
                 answer TEXT,
                 chunk_ids INT[],
-                embedding vector(768),
+                embedding vector(1024),
                 created_at TIMESTAMPTZ DEFAULT NOW()
             );
         """)
-        conn.execute("ALTER TABLE qa_cache ADD COLUMN IF NOT EXISTS embedding vector(768);")
+        conn.execute("ALTER TABLE qa_cache ADD COLUMN IF NOT EXISTS embedding vector(1024);")
+        conn.execute("ALTER TABLE qa_cache ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'en';")
 
 
 def ingest_docs():
@@ -467,9 +469,16 @@ def list_models():
 class ChatRequest(BaseModel):
     model: str = "toll-ops-agent"
     messages: list[dict]
+    
+def detect_lang(text: str) -> str:
+    try:
+        return detect(text)
+    except Exception:
+        return "en"
 
 @app.post("/v1/chat/completions")
 async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
+    lang_directive = "\n\n[IMPORTANT: Detect the exact language of the user's question above and respond strictly in that same language, keeping code symbols, filenames, and commands verbatim.]"
     st = get_session(x_session_id)
     user_msg = req.messages[-1]["content"]
     q_clean = user_msg.strip()
@@ -618,16 +627,17 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
 
 
     sites = list(load_sites().keys())
+    q_lang = detect_lang(q_clean)
     q_emb = get_embedding(q_clean)
     with psycopg.connect(DB_URL) as conn:
         cached = conn.execute(
             """
             SELECT answer FROM qa_cache
-            WHERE question = %s OR (embedding IS NOT NULL AND (embedding <=> %s::vector) < 0.12)
+            WHERE lang = %s AND (question = %s OR (embedding IS NOT NULL AND (embedding <=> %s::vector) < 0.25))
             ORDER BY (question = %s) DESC, (embedding <=> %s::vector) ASC
             LIMIT 1
             """,
-            (q_clean, str(q_emb), q_clean, str(q_emb))
+            (q_lang, q_clean, str(q_emb), q_clean, str(q_emb))
         ).fetchone()
         if cached:
             return {"id": "chatcmpl-local", "object": "chat.completion", "choices": [{"index": 0, "message": {"role": "assistant", "content": f"[CACHED]\n{cached[0]}"}, "finish_reason": "stop"}]}
@@ -636,11 +646,12 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
     system_prompt = (
         "You are a toll lane engineering assistant and raw-log retrieval router.\n"
         "RULES:\n"
-        "1. NEVER paraphrase, rewrite, or summarize raw log lines.\n"
-        "2. When quoting raw logs or code snippets, put them inside a ```text block.\n"
-        "3. Cite the exact [MANUAL | filename] and [CODE | filename:line] sources provided in Context. "
-        "Only say 'Manual match: None' if no [MANUAL] block appears in Context.\n"
-        "4. Be concise and technical. No greetings or conversational filler.\n\n"
+        "1. Always respond in the exact same language as the user's question (e.g., Chinese if asked in Chinese, Spanish if asked in Spanish), while keeping exact code symbols, filenames, commands, and log lines verbatim.\n"
+        "2. NEVER paraphrase, rewrite, or summarize raw log lines.\n"
+        "3. When quoting raw logs or code snippets, put them inside a ```text block.\n"
+        "4. Cite the exact [MANUAL | filename] and [CODE | filename:line] sources provided in Context. "
+            "Only say 'Manual match: None' if no [MANUAL] block appears in Context.\n"
+        "5. Be concise and technical. No greetings or conversational filler.\n\n"
         f"Configured sites: {sites}\nContext:\n{kb_context}"
     )
 
@@ -650,7 +661,7 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
     payload = {
                 "model": MODEL_NAME,
                 "messages": messages,
-                "options": {"temperature": 0.15, "repeat_penalty": 1.15, "num_ctx": 4096, "num_predict": 350},
+                "options": {"temperature": 0.15, "repeat_penalty": 1.15, "num_ctx": 4096, "num_predict": 300},
                 "stream": False,
     }
     if mentions_site:
@@ -685,8 +696,12 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
                 st["answer"] = ans
                 with psycopg.connect(DB_URL, autocommit=True) as conn:
                      conn.execute(
-                    "INSERT INTO qa_cache (question, answer, chunk_ids, embedding) VALUES (%s, %s, %s, %s) ON CONFLICT (question) DO UPDATE SET answer = EXCLUDED.answer, embedding = EXCLUDED.embedding",
-                    (q_clean, ans, st["used_ids"], str(q_emb))
+                    """
+                    INSERT INTO qa_cache (question, lang, answer, chunk_ids, embedding)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (question) DO UPDATE SET lang = EXCLUDED.lang, answer = EXCLUDED.answer, embedding = EXCLUDED.embedding
+                    """,
+                    (q_clean, q_lang, ans, st["used_ids"], str(q_emb))
                 )
                 return {
                     "id": "chatcmpl-local",

@@ -1,64 +1,73 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_DIR="/opt/ai-stack"
-source "${BASE_DIR}/config/ai_stack.env"
+STACK_DIR="/opt/ai-stack"
+ENV_FILE="${STACK_DIR}/config/ai_stack.env"
 
-mkdir -p "${BASE_DIR}"/{logs,docs,data/ollama,data/pgdata,data/webui}
-
-docker network inspect ai-net >/dev/null 2>&1 || docker network create ai-net
-
-# 1. Ollama Inference Engine
-docker rm -f ollama >/dev/null 2>&1 || true
-docker run -d \
-  --name ollama \
-  --restart unless-stopped \
-  --network ai-net \
-  -p 11434:11434 \
-  -e OLLAMA_KEEP_ALIVE=24h \
-  -e OLLAMA_NUM_THREAD=32 \
-  -v "${BASE_DIR}/data/ollama:/root/.ollama:Z" \
-  ollama/ollama:latest
-
-# 2. Postgres + pgvector
-docker rm -f ai-pgvector >/dev/null 2>&1 || true
-docker run -d \
-  --name ai-pgvector \
-  --restart unless-stopped \
-  --network ai-net \
-  --env-file "${BASE_DIR}/config/ai_stack.env" \
-  -v "${BASE_DIR}/data/pgdata:/var/lib/postgresql/data:Z" \
-  pgvector/pgvector:pg16
-
-# 3. AI Agent (bin, config, docs, logs mapped from host)
-docker rm -f ai-agent >/dev/null 2>&1 || true
-docker run -d \
-  --name ai-agent \
-  --restart unless-stopped \
-  --network ai-net \
-  -p 8000:8000 \
-  --env-file "${BASE_DIR}/config/ai_stack.env" \
-  -v "${BASE_DIR}/bin:/app" \
-  -v "${BASE_DIR}/config:/app/config:ro,Z" \
-  -v "${BASE_DIR}/docs:/app/docs:ro,Z" \
-  -v "${BASE_DIR}/logs:/app/logs:Z" \
-  "toll-ai-agent:${IMAGE_TAG}"
-
-# 4. Optional Open WebUI (set ENABLE_WEBUI=true in ai_stack.env to launch)
-if [ "${ENABLE_WEBUI:-false}" = "true" ]; then
-  docker rm -f open-webui >/dev/null 2>&1 || true
-  docker run -d \
-    --name open-webui \
-    --restart unless-stopped \
-    --network ai-net \
-    -p 3000:8080 \
-    -e OLLAMA_BASE_URL="http://ollama:11434" \
-    -e OPENAI_API_BASE_URL="http://ai-agent:8000/v1" \
-    -e OPENAI_API_KEY="local-free-key" \
-    -e ENABLE_RAG_WEB_SEARCH="False" \
-    -v "${BASE_DIR}/data/webui:/app/backend/data:Z" \
-    ghcr.io/open-webui/open-webui:main
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "ERROR: Missing $ENV_FILE. Copy ai_stack.env.example and configure secrets first."
+  exit 1
 fi
 
-echo "[OK] Central AI Stack started. CLI: /opt/ai-stack/bin/toll-ask \"...\" | Logs: ${BASE_DIR}/logs/ai_agent.log"
+set -a
+source "$ENV_FILE"
+set +a
 
+mkdir -p "${STACK_DIR}/"{bin,config,docs/manuals,docs/src,data/ollama,data/pgdata,logs}
+
+# 1. Create internal Docker network if missing
+docker network inspect ai-net >/dev/null 2>&1 || docker network create ai-net
+
+# 2. Ensure PostgreSQL + pgvector container exists and is running
+if ! docker ps -a --format '{{.Names}}' | grep -qx 'ai-pgvector'; then
+  echo "Creating ai-pgvector container..."
+  docker run -d --name ai-pgvector \
+    --network ai-net \
+    --restart unless-stopped \
+    -e POSTGRES_USER=aiagent \
+    -e POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-tollpass}" \
+    -e POSTGRES_DB=toll_knowledge \
+    -v "${STACK_DIR}/data/pgdata:/var/lib/postgresql/data" \
+    pgvector/pgvector:pg16
+else
+  docker start ai-pgvector >/dev/null
+fi
+
+# 3. Ensure Ollama container exists and is pinned to NUMA node 0 (16 physical cores)
+if ! docker ps -a --format '{{.Names}}' | grep -qx 'ollama'; then
+  echo "Creating ollama container (NUMA node 0, 16 physical cores)..."
+  docker run -d --name ollama \
+    --network ai-net \
+    --restart unless-stopped \
+    --cpuset-cpus="0-15" \
+    -p 127.0.0.1:11434:11434 \
+    -e OLLAMA_NUM_THREAD=16 \
+    -e OLLAMA_MAX_LOADED_MODELS=2 \
+    -e OLLAMA_KEEP_ALIVE=24h \
+    -v "${STACK_DIR}/data/ollama:/root/.ollama" \
+    ollama/ollama:latest
+else
+  docker start ollama >/dev/null
+fi
+
+# 4. Pull configured chat & embedding models (skips in <1s if already downloaded)
+if [[ "${SKIP_MODEL_PULL:-0}" != "1" ]]; then
+  echo "Verifying models: ${MODEL_NAME} and ${EMBED_MODEL}..."
+  docker exec ollama ollama pull "${MODEL_NAME}"
+  docker exec ollama ollama pull "${EMBED_MODEL}"
+fi
+
+# 5. Recreate ai-agent with latest image and directory mounts
+docker rm -f ai-agent >/dev/null 2>&1 || true
+docker run -d --name ai-agent \
+  --network ai-net \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  --env-file "${ENV_FILE}" \
+  -v "${STACK_DIR}/bin:/app" \
+  -v "${STACK_DIR}/config:/app/config:ro" \
+  -v "${STACK_DIR}/docs:/app/docs:ro" \
+  -v "${STACK_DIR}/logs:/app/logs" \
+  "toll-ai-agent:${IMAGE_TAG:-v1.0.0}"
+
+echo "AI Stack running on http://127.0.0.1:8000 (image: toll-ai-agent:${IMAGE_TAG:-v1.0.0})"
