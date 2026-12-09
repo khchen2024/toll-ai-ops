@@ -25,8 +25,10 @@
 <header>
   <h1>Toll AI Operations Copilot</h1>
   <div style="display:flex;align-items:center;gap:14px;">
+    <span id="user-badge" style="font-size:12px;color:#38bdf8;"></span>
     <span style="font-size:12px;color:#94a3b8;">Fast-Path MCP + Hybrid RAG</span>
     <a href="/brief" target="_blank" style="background:#334155;color:#38bdf8;text-decoration:none;border:1px solid #475569;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:600;">Help / Overview</a>
+    <a href="/logout" style="background:#450a0a;color:#fca5a5;text-decoration:none;border:1px solid #991b1b;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:600;">Sign Out</a>
   </div>
 </header>
 <div class="quick-bar">
@@ -42,6 +44,18 @@
   <button class="send" onclick="sendMsg()">Send</button>
 </footer>
 <script>
+let userRole = 'viewer';
+fetch('/me').then(r => r.json()).then(me => {
+  userRole = me.role || 'viewer';
+  const badge = document.getElementById('user-badge');
+  if (badge) badge.textContent = `${me.user} (${userRole})`;
+  if (userRole !== 'admin') {
+    document.querySelectorAll('.quick-bar button').forEach(b => {
+      if (b.textContent.trim() === '/pending') b.style.display = 'none';
+    });
+  }
+});
+
 const sid = 'web-' + Math.random().toString(36).slice(2);
 const box = document.getElementById('chat');
 
@@ -49,7 +63,7 @@ function appendMsg(text, cls, withFb=false) {
   const div = document.createElement('div');
   div.className = 'msg ' + cls;
   div.textContent = text;
-  if (withFb) {
+  if (withFb && userRole !== 'viewer') {
     const fb = document.createElement('div');
     fb.className = 'fb-bar';
     fb.innerHTML = `<button onclick="sendCmd('/good')">Good (/good)</button>

@@ -57,17 +57,32 @@ if [[ "${SKIP_MODEL_PULL:-0}" != "1" ]]; then
   docker exec ollama ollama pull "${EMBED_MODEL}"
 fi
 
-# 5. Recreate ai-agent with latest image and directory mounts
+# 5. Recreate ai-agent (bound only to localhost:8001 for CLI debug; internal port 8000 on ai-net)
 docker rm -f ai-agent >/dev/null 2>&1 || true
 docker run -d --name ai-agent \
+  --network ai-net \
+  --restart unless-stopped \
+  -p 127.0.0.1:8001:8000 \
+  --env-file "${ENV_FILE}" \
+  -v "${STACK_DIR}/bin:/app" \
+  -v "${STACK_DIR}/config:/app/config:ro" \
+  -v "${STACK_DIR}/config:/app/config:ro" \
+  -v "${STACK_DIR}/config:/app/config:ro" \
+  -v "${STACK_DIR}/docs:/app/docs:ro" \
+  -v "${STACK_DIR}/logs:/app/logs" \
+  "toll-ai-agent:${IMAGE_TAG:-v1.0.1}"
+
+# 6. Recreate ai-gateway (public port 8000 -> IP allowlist + role-based login -> ai-agent:8000)
+docker rm -f ai-gateway >/dev/null 2>&1 || true
+docker run -d --name ai-gateway \
   --network ai-net \
   --restart unless-stopped \
   -p 8000:8000 \
   --env-file "${ENV_FILE}" \
   -v "${STACK_DIR}/bin:/app" \
   -v "${STACK_DIR}/config:/app/config:ro" \
-  -v "${STACK_DIR}/docs:/app/docs:ro" \
-  -v "${STACK_DIR}/logs:/app/logs" \
-  "toll-ai-agent:${IMAGE_TAG:-v1.0.0}"
+  -v "${STACK_DIR}/config:/app/config:ro" \
+  "toll-ai-agent:${IMAGE_TAG:-v1.0.1}" \
+  uvicorn gateway:app --host 0.0.0.0 --port 8000
 
 echo "AI Stack running on http://127.0.0.1:8000 (image: toll-ai-agent:${IMAGE_TAG:-v1.0.0})"
