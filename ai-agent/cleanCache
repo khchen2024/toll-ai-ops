@@ -1,0 +1,1 @@
+docker exec ai-pgvector psql -U aiagent -d toll_knowledge -c "TRUNCATE TABLE qa_cache;"

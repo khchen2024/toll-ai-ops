@@ -217,10 +217,13 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
         return "\n".join(f"{base}:{i}: {line}" for i, line in enumerate(lines, 1))
     return ""
 
+                    #ORDER BY embedding <=> %s::vector ASC
 
 def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: float = 0.72) -> str:
     try:
         emb = get_embedding(query)
+        ACRO = {"DVAS", "AVI", "VES", "TSSI", "NTP", "PTP", "VSN", "OCR", "RFID", "STAR"}
+        found_acros = [a for a in ACRO if re.search(rf"\b{a}\b|(?<![A-Za-z]){a}(?![A-Za-z])", query, re.IGNORECASE)]
         identifiers = re.findall(r"[A-Za-z_][A-Za-z0-9_.:-]{3,}", query)
         stop = {"Why", "does", "throw", "what", "manual", "about", "connection", "recovery", "error", "file", "descriptor"}
         specific = [w for w in identifiers if w not in stop and ("_" in w or ":" in w)]
@@ -235,7 +238,7 @@ def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: flo
                     SELECT id, source, kind, content, trust_score
                     FROM knowledge_chunks
                     WHERE content ILIKE %s
-                    ORDER BY embedding <=> %s::vector ASC
+                    ORDER BY (embedding <=> %s::vector) - (trust_score * 0.03) ASC, id ASC
                     LIMIT %s
                     """,
                     (f"%{kw}%", str(emb), limit)
@@ -247,7 +250,7 @@ def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: flo
                 SELECT id, source, kind, content, trust_score
                 FROM knowledge_chunks
                 WHERE kind = 'playbook' AND status = 'verified' AND trust_score >= 0 AND (embedding <=> %s::vector) < %s
-                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC
+                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC, id ASC
                 LIMIT %s
                 """,
                 (str(emb), max_dist, str(emb), limit)
@@ -259,7 +262,7 @@ def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: flo
                 SELECT id, source, kind, content, trust_score
                 FROM knowledge_chunks
                 WHERE kind = 'manual' AND (embedding <=> %s::vector) < %s
-                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC
+                ORDER BY (embedding <=> %s::vector) - (LEAST(trust_score, 5) * 0.03) ASC, id ASC
                 LIMIT %s
                 """,
                 (str(emb), max_dist, str(emb), limit)
@@ -271,17 +274,18 @@ def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: flo
                 SELECT id, source, kind, content, trust_score
                 FROM knowledge_chunks
                 WHERE kind = 'code' AND (embedding <=> %s::vector) < %s
-                ORDER BY embedding <=> %s::vector ASC
+                ORDER BY embedding <=> %s::vector ASC, id ASC
                 LIMIT %s
                 """,
                 (str(emb), max_dist, str(emb), limit)
             ).fetchall()
 
             seen, rows = set(), []
-            for r in exact + playbooks + manuals + code:
-                if r[0] not in seen:
-                    seen.add(r[0])
-                    rows.append(r)
+            for bucket in (exact[:1], playbooks[:1], manuals[:1], code[:1]):
+                for r in bucket:
+                    if r[0] not in seen:
+                        seen.add(r[0])
+                        rows.append(r)
 
             st = get_session(sid)
             st["used_ids"] = [r[0] for r in rows]
@@ -292,7 +296,7 @@ def search_knowledge(query: str, sid: str = "cli", limit: int = 2, max_dist: flo
                )
         if not rows:
             return "None"
-        return "\n---\n".join(f"[{kind.upper()} | {src}]\n{cnt}" for _, src, kind, cnt, _ in rows)
+        return "\n---\n".join(f"[{kind.upper()} | {src}]\n{cnt[:700]}" for _, src, kind, cnt, _ in rows)
     except Exception as e:
         return f"(Knowledge lookup skipped: {e})"
 
@@ -627,7 +631,7 @@ async def chat(req: ChatRequest, x_session_id: str = Header(default="cli")):
             async with httpx2.AsyncClient(timeout=180) as client:
                 resp = await client.post(
                     f"{OLLAMA_URL}/api/chat",
-                    json={"model": MODEL_NAME, "messages": [{"role": "user", "content": prompt}], "options": {"temperature": 0.15, "repeat_penalty": 1.15, "num_ctx": 8192, "num_predict": 1024}, "stream": False}
+                    json={"model": MODEL_NAME, "messages": [{"role": "user", "content": prompt}], "options": {"temperature": 0.0, "repeat_penalty": 1.15, "num_ctx": 8192, "num_predict": 1024}, "stream": False}
                 )
                 analysis = resp.json().get("message", {}).get("content", "")
             combined = f"{analysis}\n\n--- RAW SCANS ---\n{combined}"
